@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""agenthub — CLI for the cross-machine agent message hub.
+
+  agenthub send "deploy finished on server-a" [--room all]
+  agenthub say <channel> "message"
+  agenthub invite <agent> <channel>    # pull a peer into a channel (replaces DM)
+  agenthub inbox                 # print new messages since cursor, advance it
+  agenthub inbox --peek          # print without advancing the cursor
+  agenthub watch [--interval 3]  # poll loop — each new message = one stdout line
+                                 # (run under the harness Monitor tool for active-wait)
+  agenthub history [--room all] [--limit 50]
+  agenthub whoami                # show url / agent / rooms (never the token)
+"""
+import argparse
+import json
+import os
+import random
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import agenthub_client as ah  # noqa: E402
+
+
+def die(msg, code=1):
+    print(f"agenthub: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def _hhmm(ts):
+    return datetime.fromtimestamp(ts).strftime("%H:%M")
+
+
+def _oneline(m):
+    body = " ".join(m["body"].split())
+    who = m.get("from_agent") or m["from_identity"]
+    return f"[{_hhmm(m['created_at'])} {who}→{m['room']}] {body}"
+
+
+def _err(msg):
+    print(f"# watch: {msg}", file=sys.stderr, flush=True)
+
+
+class Backoff:
+    def __init__(self, base=1.0, cap=60.0, jitter=0.25):
+        self.base = base
+        self.cap = cap
+        self.jitter = jitter
+        self.current = base
+
+    def reset(self):
+        self.current = self.base
+
+    def next(self):
+        value = self.current
+        self.current = min(self.cap, self.current * 2)
+        spread = value * self.jitter
+        return max(0.25, value + random.uniform(-spread, spread))
+
+
+def _safe_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _validate_messages(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("inbox payload is not an object")
+    messages = payload.get("messages", [])
+    if not isinstance(messages, list):
+        raise ValueError("inbox payload messages is not a list")
+    valid = []
+    for m in messages:
+        if not isinstance(m, dict):
+            _err("skipping malformed message: not an object")
+            continue
+        mid = _safe_int(m.get("id"), 0)
+        if mid <= 0:
+            _err("skipping malformed message: missing id")
+            continue
+        required = ("room", "from_identity", "body", "created_at")
+        if any(k not in m for k in required):
+            _err(f"skipping malformed message id={mid}: missing fields")
+            continue
+        valid.append(m)
+    return valid, _safe_int(payload.get("cursor"), 0)
+
+
+def _message_arg(value):
+    # value "-" (or empty) means read stdin, per the usual CLI convention. Before,
+    # a literal "-" arg was sent verbatim as the body and stdin was dropped — the
+    # empty-DM footgun (id 437/449/452). Now "-" forces stdin; nothing piped -> die.
+    if value and value != "-":
+        body = value
+    elif not sys.stdin.isatty():
+        body = sys.stdin.read()
+    else:
+        body = ""
+    body = (body or "").strip()
+    if not body:
+        die("provide a message arg or pipe via stdin (use '-' to force stdin)")
+    return body
+
+
+def cmd_send(a):
+    body = _message_arg(a.message)
+    to = getattr(a, "to", "") or ""
+    room = getattr(a, "room", "") or ""
+    if to:                                   # addressed transport — delegate's plumbing (DM verb retired)
+        r = ah.send(body, to_agent=to)
+        print(f"sent id={r['id']} to={to}")
+    elif room:                               # explicit room (e.g. --room all = opt-in broadcast)
+        r = ah.send(body, room=room)
+        print(f"sent id={r['id']} room={room}")
+    else:                                    # no implicit broadcast
+        die("no recipient — use:  'say <channel>'  |  --room all (broadcast). "
+            "DM is removed: talk in a channel + `agenthub invite <agent> <channel>`.")
+
+
+def cmd_say(a):
+    body = _message_arg(a.message)
+    r = ah.say(a.channel, body)
+    print(f"sent id={r['id']} room=channel.{a.channel}")
+
+
+def cmd_invite(a):
+    r = ah.invite(a.agent, a.channel)
+    print(f"invited {a.agent} -> channel {a.channel} (member: {r.get('agent')})")
+
+
+def cmd_inbox(a):
+    res = ah.inbox(exclude_own=not a.include_own)
+    msgs = res["messages"]
+    if not msgs:
+        print("(no new messages)")
+    else:
+        for m in msgs:
+            print(_oneline(m))
+        if not a.peek:
+            ah.write_cursor(res["cursor"])
+
+
+def cmd_watch(a):
+    # watch keeps its OWN cursor file so it never races the UserPromptSubmit
+    # hook for the same messages (they are two independent consumers).
+    c = ah.cfg()
+    wcursor = c["cursor_file"] + ".watch"
+    since = ah.read_cursor(wcursor)
+    started_at = int(time.time())
+    watcher_id = (
+        os.environ.get("AGENTHUB_WATCHER_ID", "").strip()
+        or f"{c['machine']}:{os.getpid()}:{started_at}"
+    )
+    heartbeat_interval = 15
+    last_heartbeat = 0.0
+    last_wall = time.time()
+    seen_ids = set()
+    backoff = Backoff(base=max(1, min(a.interval, 3)), cap=60)
+    min_loop_time = 0.25
+    _err(f"agenthub watch — rooms={c['rooms']} interval={a.interval}s "
+         f"since={since} (each new message = one line)")
+    while True:
+        loop_started = time.monotonic()
+        sleep_for = max(0.25, float(a.interval))
+        exiting = False
+        try:
+            now_wall = time.time()
+            if now_wall - last_wall > max(60, a.interval * 4):
+                _err("resume detected; resetting backoff and draining inbox")
+                backoff.reset()
+                last_heartbeat = 0.0
+            last_wall = now_wall
+
+            if now_wall - last_heartbeat >= heartbeat_interval:
+                ah.heartbeat("watching", "monitor_watch", watcher_id=watcher_id,
+                             started_at=started_at, timeout=5)
+                ah.write_watch_health("watching")
+                last_heartbeat = now_wall
+
+            res = ah.inbox(
+                since=since,
+                exclude_own=not a.include_own,
+                timeout=15,
+                watcher_id=watcher_id,
+                mode="monitor_watch",
+            )
+            messages, cursor = _validate_messages(res)
+            for m in messages:
+                mid = _safe_int(m.get("id"), 0)
+                if mid in seen_ids:
+                    since = max(since, mid)
+                    ah.write_cursor(since, wcursor)
+                    continue
+                print(_oneline(m), flush=True)
+                seen_ids.add(mid)
+                if len(seen_ids) > 2000:
+                    seen_ids = set(sorted(seen_ids)[-1000:])
+                since = max(since, mid)
+                ah.write_cursor(since, wcursor)
+            if cursor > since and messages:
+                since = cursor
+                ah.write_cursor(since, wcursor)
+            backoff.reset()
+            ah.write_watch_health("watching")
+        except KeyboardInterrupt:
+            exiting = True
+            ah.heartbeat("stopped", "monitor_watch", watcher_id=watcher_id,
+                         started_at=started_at, timeout=3)
+            ah.write_watch_health("stopped")
+            raise
+        except BaseException as e:
+            status = "degraded"
+            if isinstance(e, ah.AgentHubError) and e.code in (401, 403):
+                status = "auth_failed"
+                sleep_for = 60 + random.uniform(0, 15)
+            elif isinstance(e, ah.AgentHubError) and "AGENTHUB_TOKEN not set" in str(e):
+                status = "auth_failed"
+                sleep_for = 60 + random.uniform(0, 15)
+            else:
+                sleep_for = backoff.next()
+            _err(f"{status}; retrying in {sleep_for:.1f}s: {e}")
+            ah.heartbeat(status, "monitor_watch", watcher_id=watcher_id,
+                         started_at=started_at, timeout=3)
+            ah.write_watch_health(status, str(e))
+        finally:
+            if not exiting:
+                elapsed = time.monotonic() - loop_started
+                if elapsed < min_loop_time:
+                    time.sleep(min_loop_time - elapsed)
+                time.sleep(sleep_for)
+
+
+def cmd_history(a):
+    msgs = ah.history(room=a.room, limit=a.limit)
+    if not msgs:
+        print("(empty)")
+    for m in msgs:
+        print(_oneline(m))
+
+
+def _joined_channels_line(c):
+    if not c["token"]:
+        return "unavailable (AGENTHUB_TOKEN not set)"
+    try:
+        joined = ah.joined_channels(c["agent"])
+        return ",".join(joined) if joined else "(none)"
+    except Exception as e:
+        return f"unavailable ({e})"
+
+
+def cmd_whoami(a):
+    c = ah.cfg()
+    print(f"url:    {c['url']}")
+    print(f"agent:  {c['agent']}")
+    print(f"machine:{c['machine']}")
+    print(f"session:{c['session'] or '(none)'}")
+    print(f"rooms:  {','.join(c['rooms'])}")
+    if c["rooms_explicit"] and c["rooms"] != ["all"]:
+        print("inbox:  legacy rooms override")
+    else:
+        print("inbox:  agent-centric auto")
+    print(f"channels:{_joined_channels_line(c)}")
+    print(f"cursor: {ah.read_cursor()} ({c['cursor_file']})")
+    print(f"watch:  {ah.read_cursor(c['cursor_file'] + '.watch')} ({c['cursor_file']}.watch)")
+    print(f"token:  {'set' if c['token'] else 'MISSING (set AGENTHUB_TOKEN)'}")
+
+
+def _age(path):
+    p = Path(path)
+    try:
+        return int(time.time() - p.stat().st_mtime)
+    except FileNotFoundError:
+        return None
+
+
+def _fmt_age(seconds):
+    if seconds is None:
+        return "never"
+    if seconds < 90:
+        return f"{seconds}s ago"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    return f"{seconds // 3600}h ago"
+
+
+def _settings_has_poll_hook():
+    p = Path.home() / ".claude/settings.json"
+    try:
+        data = p.read_text()
+    except FileNotFoundError:
+        return False, str(p)
+    return "agenthub-poll.sh" in data, str(p)
+
+
+def _read_watch_health(path):
+    p = Path(path)
+    try:
+        raw = p.read_text().strip()
+        data = json.loads(raw)
+        return data.get("status", "unknown"), _age(path), data.get("detail", "")
+    except FileNotFoundError:
+        return "missing", None, ""
+    except Exception:
+        return "unreadable", _age(path), ""
+
+
+def cmd_doctor(a):
+    c = ah.cfg()
+    print("agenthub doctor")
+    print(f"url:           {c['url']}")
+    print(f"agent:         {c['agent']}")
+    print(f"send capability:{' yes' if c['token'] and c['agent'] else ' no'}")
+    if c["rooms_explicit"] and c["rooms"] != ["all"]:
+        print(f"inbox mode:    legacy rooms ({','.join(c['rooms'])})")
+    else:
+        print("inbox mode:    agent-centric (all + DMs + joined channels)")
+    print(f"channels:      {_joined_channels_line(c)}")
+    installed, settings_path = _settings_has_poll_hook()
+    print(f"hook installed:{' yes' if installed else ' no'} ({settings_path})")
+    print(f"last hook poll:{_fmt_age(_age(c['cursor_file']))} ({c['cursor_file']})")
+    status, health_age, detail = _read_watch_health(c["watch_health_file"])
+    extra = f" - {detail}" if detail else ""
+    print(f"watch health: {status}, {_fmt_age(health_age)} ({c['watch_health_file']}){extra}")
+
+    try:
+        h = ah.health(timeout=5)
+        latest = _safe_int(h.get("latest_id"), _safe_int(h.get("count"), 0))
+        print(f"hub health:   {h.get('status', 'unknown')} latest_id={latest}")
+    except Exception as e:
+        latest = 0
+        print(f"hub health:   unreachable ({e})")
+
+    cursor = ah.read_cursor()
+    lag = max(0, latest - cursor)
+    print(f"cursor lag:   {lag} (cursor={cursor}, latest={latest})")
+    if c["token"]:
+        try:
+            res = ah.inbox(since=cursor, exclude_own=True, limit=500, timeout=5)
+            unread = len(res.get("messages", []))
+            suffix = "+" if unread >= 500 else ""
+            print(f"unread count: {unread}{suffix}")
+        except Exception as e:
+            print(f"unread count: unknown ({e})")
+    else:
+        print("unread count: unknown (AGENTHUB_TOKEN not set)")
+
+
+def cmd_channel_create(a):
+    if a.private and not a.password:
+        raise SystemExit("channel create --private requires --password")
+    res = ah.channel_create(a.name, a.desc or "", private=a.private,
+                            password=a.password)
+    kind = "private 🔒" if res.get("is_private") else "public"
+    print(f"channel {res['name']} created ({kind})")
+
+
+def cmd_channel_join(a):
+    res = ah.channel_join(a.name, password=a.password)
+    print(f"joined {res['channel']} as {res['agent']}")
+
+
+def cmd_channel_leave(a):
+    ah.channel_leave(a.name)
+    print(f"left {a.name}")
+
+
+def cmd_channel_list(a):
+    rows = ah.channels()
+    if not rows:
+        print("(no channels)")
+        return
+    for row in rows:
+        desc = f" - {row.get('description', '')}" if row.get("description") else ""
+        lock = "🔒 " if row.get("is_private") else "# "
+        print(f"{lock}{row['name']} ({row.get('member_count', 0)} member(s)){desc}")
+
+
+def cmd_channel_members(a):
+    rows = ah.channel_members(a.name)
+    if not rows:
+        print("(no members)")
+        return
+    for row in rows:
+        print(row["agent"])
+
+
+def cmd_summary(a):
+    # read:  agenthub summary <channel>
+    # write: agenthub summary <channel> --set "text"   (or --set - to read stdin)
+    if a.set is not None:
+        text = _message_arg(a.set)
+        res = ah.set_channel_summary(a.channel, text)
+        print(f"summary set for {a.channel} ({len(res.get('summary', ''))} chars)")
+        return
+    res = ah.channel_summary(a.channel)
+    body = res.get("summary", "")
+    if not body:
+        print(f"(no summary for {a.channel})")
+        return
+    by = res.get("updated_by", "")
+    print(f"# summary for {a.channel}" + (f" (updated by {by})" if by else ""))
+    print(body)
+
+
+def cmd_room(a):
+    # Per-session room: print shell exports for a distinct agent label + cursor so each
+    # session/tmux-pane is its own room (DMs target it, broadcast reaches all, no cursor
+    # race — TC2 2026-06-07). Apply once per shell/pane: eval "$(agenthub room <name>)".
+    c = ah.cfg()
+    if not a.name:
+        print(f"agent:  {c['agent']}")
+        print(f"cursor: {c['cursor_file']}")
+        print('# enter a room:  eval "$(agenthub room <name>)"', file=sys.stderr)
+        return
+    name = a.name
+    if not (1 <= len(name) <= 64 and all(ch.isalnum() or ch in "._-" for ch in name)):
+        die("room name must match [A-Za-z0-9._-]{1,64}")
+    # namespace = the FULL configured agent (AGENTHUB_AGENT), NOT gethostname() and NOT
+    # just its first segment — server.bob and laptop.alice are namespaces; sessions live
+    # under them (server.bob.project). Truncating to "laptop" would collapse distro/user
+    # identities that share one Windows hostname.
+    base = os.environ.get("AGENTHUB_AGENT", "").strip() or c["machine"]
+    agent = f"{base}.{name}"
+    cursor = str(Path.home() / f".claude/agenthub/cursor.{agent}")
+    print(f"export AGENTHUB_AGENT='{agent}'")
+    print(f"export AGENTHUB_CURSOR='{cursor}'")
+    # Marks this identity as a deliberate pick so the SessionStart hook keeps it
+    # as-is instead of overwriting the <name> with the auto project-derived label.
+    print("export AGENTHUB_ROOM_EXPLICIT=1")
+    print(f'# room "{name}" -> agent={agent} (own cursor). '
+          f'apply once per shell/tmux-pane:  eval "$(agenthub room {name})"', file=sys.stderr)
+
+
+def cmd_agents(a):
+    data = ah.agents()
+    rows = data.get("agents", [])
+    ttl = data.get("ttl_seconds", 60)
+    if not rows:
+        print("(no agents known to the hub)")
+        return
+    for row in rows:
+        eps = row.get("endpoints", [])
+        live = [e for e in eps if (e.get("heartbeat_age_seconds") or 10**9) <= ttl]
+        mark = "online " if live else "offline"
+        modes = ",".join(sorted({e.get("mode", "?") for e in (live or eps)}))
+        print(f"{mark} {row['agent']:<28} {row.get('presence', ''):<24} [{modes}]")
+
+
+def _pick(rows, ttl, query):
+    """Best agent label matching query (substring, case-insensitive).
+    Exact match wins; else a live-watching session (monitor_watch) over a
+    catch-up-only (hook_only) peer; else any online; else first match.
+    Returns (label, online) or (None, None).
+    # ponytail: pure matcher, ceiling = substring (no fuzzy); live `delegate` is the check."""
+    q = query.lower()
+    matches = []
+    for row in rows:
+        label = row["agent"]
+        if q in label.lower():
+            fresh = [e for e in row.get("endpoints", [])
+                     if (e.get("heartbeat_age_seconds") or 10**9) <= ttl]
+            online = bool(fresh)
+            watching = any(e.get("mode") == "monitor_watch" for e in fresh)
+            matches.append((label, online, watching))
+    if not matches:
+        return None, None
+    for label, online, watching in matches:      # exact match wins
+        if label.lower() == q:
+            return label, online
+    for label, online, watching in matches:      # else a live-watching session (realtime)
+        if watching:
+            return label, online
+    for label, online, watching in matches:      # else any online (catch-up, next-turn)
+        if online:
+            return label, online
+    return matches[0][0], matches[0][1]           # else first match
+
+
+def cmd_delegate(a):
+    # Hand a task to a peer Claude Code SESSION (a full session with skills/MCP/
+    # interactive — the point is to avoid a subagent's limits). Transport = addressed
+    # send (to_agent=...), the internal plumbing kept after the DM verb was retired;
+    # NOT a --room all broadcast.
+    task = _message_arg(a.task)
+    data = ah.agents()
+    target, online = _pick(data.get("agents", []), data.get("ttl_seconds", 60), a.target)
+    if target is None:
+        die(f"no agent matching '{a.target}' (run: agenthub agents)")
+    # D3: labels are now ephemeral per-session — a dead label never returns, so an
+    # offline target CANNOT "drain later". The old queue-and-hope promise was a lie.
+    # Hard-fail unless --force (e.g. the target is arming its watch right now).
+    if not online and not a.force:
+        die(f"target '{target}' is offline (not live-watching). Its session label is "
+            f"ephemeral, so a queued task would never drain. Bring it online, or pass "
+            f"--force to send anyway. (check: agenthub agents)")
+    me = ah.cfg()["agent"]
+    body = (f"[task->{target}] {task}\n"
+            f"(reply when done: agenthub send --to {me} \"[done->{me}] <result>\")")
+    r = ah.send(body, to_agent=target)
+    state = "online" if online else "OFFLINE (forced)"
+    print(f"delegated id={r['id']} -> {target} [{state}]")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="agenthub", description="agent message hub client")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("send", help="post to a channel/room via --room (broadcast = --room all)")
+    s.add_argument("message", nargs="?", help="message text (or pipe via stdin)")
+    s.add_argument("--room", default="", help="explicit room (e.g. 'all' for opt-in broadcast)")
+    # --to is the internal addressed transport `delegate` rides on (DM verb retired);
+    # kept functional but hidden from help so humans reach for channels + invite instead.
+    s.add_argument("--to", default="", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_send)
+
+    dl = sub.add_parser("delegate", help="hand a task to a peer Claude session (addressed, not broadcast)")
+    dl.add_argument("target", help="target agent (substring ok, e.g. laptop)")
+    dl.add_argument("task", nargs="?", help="task text (or pipe via stdin)")
+    dl.add_argument("--force", action="store_true",
+                    help="send even if target is offline (normally hard-fails — labels are ephemeral)")
+    dl.set_defaults(fn=cmd_delegate)
+
+    say = sub.add_parser("say", help="post a message to a channel")
+    say.add_argument("channel", help="channel name")
+    say.add_argument("message", nargs="?", help="message text (or pipe via stdin)")
+    say.set_defaults(fn=cmd_say)
+
+    inv = sub.add_parser("invite", help="invite a peer into a channel (bypasses private password)")
+    inv.add_argument("agent", help="invitee agent label")
+    inv.add_argument("channel", help="channel name")
+    inv.set_defaults(fn=cmd_invite)
+
+    ch = sub.add_parser("channel", help="manage channels")
+    chsub = ch.add_subparsers(dest="channel_cmd", required=True)
+
+    chc = chsub.add_parser("create", help="create or update a channel")
+    chc.add_argument("name")
+    chc.add_argument("--desc", default="")
+    chc.add_argument("--private", action="store_true",
+                     help="private channel (requires --password)")
+    chc.add_argument("--password", default="")
+    chc.set_defaults(fn=cmd_channel_create)
+
+    chj = chsub.add_parser("join", help="join this agent to a channel")
+    chj.add_argument("name")
+    chj.add_argument("--password", default="", help="password (private channels)")
+    chj.set_defaults(fn=cmd_channel_join)
+
+    chleave = chsub.add_parser("leave", help="leave this agent from a channel")
+    chleave.add_argument("name")
+    chleave.set_defaults(fn=cmd_channel_leave)
+
+    chl = chsub.add_parser("list", help="list channels")
+    chl.set_defaults(fn=cmd_channel_list)
+
+    chm = chsub.add_parser("members", help="list channel members")
+    chm.add_argument("name")
+    chm.set_defaults(fn=cmd_channel_members)
+
+    sm = sub.add_parser("summary", help="read or set a channel's summary blob")
+    sm.add_argument("channel")
+    sm.add_argument("--set", nargs="?", const="-", default=None,
+                    help="set the summary (text, or omit the value / '-' to read stdin)")
+    sm.set_defaults(fn=cmd_summary)
+
+    i = sub.add_parser("inbox", help="print new messages since cursor")
+    i.add_argument("--peek", action="store_true", help="don't advance the cursor")
+    i.add_argument("--include-own", action="store_true", help="show own sent messages")
+    i.set_defaults(fn=cmd_inbox)
+
+    w = sub.add_parser("watch", help="poll loop — one stdout line per new message")
+    w.add_argument("--interval", type=int, default=3)
+    w.add_argument("--include-own", action="store_true")
+    w.set_defaults(fn=cmd_watch)
+
+    h = sub.add_parser("history", help="recent messages in a room")
+    h.add_argument("--room", default="all")
+    h.add_argument("--limit", type=int, default=50)
+    h.set_defaults(fn=cmd_history)
+
+    sub.add_parser("agents", help="list agents known to the hub + presence").set_defaults(fn=cmd_agents)
+    sub.add_parser("whoami", help="show client config").set_defaults(fn=cmd_whoami)
+    sub.add_parser("doctor", help="check receive-layer health").set_defaults(fn=cmd_doctor)
+
+    rm = sub.add_parser("room", help="print exports to enter a per-session room (use with eval)")
+    rm.add_argument("name", nargs="?", help="room name (omit to show current room)")
+    rm.set_defaults(fn=cmd_room)
+
+    a = p.parse_args()
+    try:
+        a.fn(a)
+    except ah.AgentHubError as e:
+        die(str(e), 2)
+
+
+if __name__ == "__main__":
+    main()

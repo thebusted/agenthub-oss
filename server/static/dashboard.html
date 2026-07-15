@@ -1,0 +1,703 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agenthub</title>
+<style>
+  :root {
+    --bg:#0d1117; --panel:#141b22; --panel-2:#1a222d;
+    --border:#222c38; --border-soft:#1b2029;
+    --fg:#cdd6e0; --muted:#7a8699; --faint:#545e6e;
+    --accent:#5ac8d8; --accent-ink:#062226;
+    --watching:#3fb950; --away:#d9a441; --offline:#464f5d;
+    --red:#e5534b;
+    --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg:#f6f8fa; --panel:#ffffff; --panel-2:#eef1f5;
+      --border:#d5dbe2; --border-soft:#e5e9ef;
+      --fg:#1a2029; --muted:#5c6773; --faint:#97a1af;
+    }
+  }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; }
+  body { background:var(--bg); color:var(--fg);
+         font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+
+  #app { display:grid; grid-template-columns:250px 1fr; grid-template-rows:minmax(0,1fr); height:100vh; overflow:hidden; }
+
+  /* ---- sidebar : one console surface, no separate theme ---- */
+  #sidebar { background:var(--bg); color:var(--fg); border-right:1px solid var(--border); display:flex; flex-direction:column; min-width:0; }
+  .ws-header { padding:14px 16px 12px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:6px; }
+  .ws-name { font-weight:700; font-size:14px; letter-spacing:.02em; }
+  .ws-name::before { content:"\25C6"; color:var(--accent); font-size:10px; margin-right:2px; }
+
+  .side-scroll { flex:1; min-height:0; overflow-y:auto; padding:12px 8px; }
+  .side-section { margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--border-soft); }
+  .side-section:last-child { border-bottom:none; margin-bottom:0; }
+  .side-title { display:flex; align-items:center; gap:6px; padding:2px 8px 6px;
+    font-size:11px; font-weight:600; letter-spacing:.09em; text-transform:uppercase; color:var(--muted); }
+  .side-title .cnt { font-weight:400; text-transform:none; letter-spacing:normal; color:var(--faint); }
+  .mini-btn { margin-left:auto; background:transparent; border:none; color:var(--muted); cursor:pointer; font-size:15px; line-height:1; padding:0 4px; font-family:var(--mono); }
+  .mini-btn:hover { color:var(--accent); }
+
+  .chan-row, .dm-row, .agent-row { display:flex; align-items:center; gap:8px; padding:6px 8px; margin:1px 0; border-radius:5px; cursor:pointer;
+    color:var(--fg); border-left:2px solid transparent; }
+  .chan-row:hover, .dm-row:hover, .agent-row:hover { background:var(--panel-2); }
+  .chan-row.active, .dm-row.active { background:var(--panel-2); border-left-color:var(--accent); }
+  .chan-icon { opacity:.7; width:14px; text-align:center; flex:0 0 auto; font-family:var(--mono); }
+  .chan-name, .dm-name, .agent-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    font-family:var(--mono); font-size:12.5px; }
+  .chan-meta { font-size:11px; color:var(--faint); flex:0 0 auto; font-family:var(--mono); font-variant-numeric:tabular-nums; }
+  .join-hint { font-size:11px; color:var(--accent); flex:0 0 auto; padding:1px 6px; border-radius:4px; }
+  .join-hint:hover { text-decoration:underline; }
+  .side-link { display:block; width:100%; text-align:left; background:transparent; border:none; color:var(--muted); font-size:12px; padding:6px 8px; cursor:pointer; }
+  .side-link:hover { color:var(--accent); text-decoration:underline; }
+  .empty-mini { color:var(--faint); font-size:12px; padding:6px 8px; }
+
+  /* fleet-by-machine grouping — the signature element */
+  .fleet-machine { padding:9px 8px 3px; font-family:var(--mono); font-size:10px; font-weight:700;
+    text-transform:uppercase; letter-spacing:.08em; color:var(--faint); }
+
+  .pdot { width:7px; height:7px; border-radius:50%; background:var(--offline); display:inline-block; flex:0 0 auto; }
+  .pdot.watching { background:var(--watching); }
+  .pdot.daemon { background:var(--accent); }
+  .pdot.catchup { background:var(--away); }
+  .pdot.offline { background:var(--offline); }
+  .pdot.lastseen { background:var(--offline); opacity:.5; }
+  .pdot.stale { background:var(--away); }
+  #live { background:var(--accent); }
+  #live.stale { background:var(--away); }
+
+  @keyframes fleet-pulse { 0%,100% { opacity:1; transform:scale(1); } 50% { opacity:.4; transform:scale(1.45); } }
+  @media (prefers-reduced-motion: no-preference) {
+    .pdot.watching { animation:fleet-pulse 1.8s ease-in-out infinite; }
+    #live:not(.stale) { animation:fleet-pulse 1.6s ease-in-out infinite; }
+  }
+
+  .side-footer { border-top:1px solid var(--border-soft); padding:10px 12px 12px; }
+  .side-footer label { display:block; font-size:10px; text-transform:uppercase; letter-spacing:.07em; color:var(--faint); margin-bottom:5px; }
+  .side-footer input { width:100%; background:var(--panel-2); border:1px solid var(--border); color:var(--fg);
+    border-radius:6px; padding:6px 8px; font:12.5px var(--mono); }
+  .side-footer input:focus { outline:none; border-color:var(--accent); }
+
+  /* ---- main pane ---- */
+  #mainpane { display:flex; flex-direction:column; min-width:0; min-height:0; background:var(--bg); }
+  #room-header { padding:12px 20px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  #room-title { font-weight:700; font-size:15px; font-family:var(--mono); }
+  #room-sub { color:var(--muted); font-size:12px; }
+
+  .hdr-telemetry { margin-left:auto; display:flex; align-items:center; gap:7px; font-family:var(--mono); font-size:11.5px; color:var(--muted); white-space:nowrap; }
+  .hdr-telemetry #status { text-transform:uppercase; letter-spacing:.05em; font-weight:600; color:var(--fg); }
+  #live.stale + #status { color:var(--away); }
+  .hdr-telemetry .tm-sep { color:var(--faint); }
+  .hdr-telemetry #h-count, .hdr-telemetry #h-latest { color:var(--fg); font-weight:600; font-variant-numeric:tabular-nums; }
+
+  .messages { flex:1; min-height:0; overflow-y:auto; padding:14px 20px; }
+  .msg-row { display:flex; gap:10px; padding:3px 6px; border-radius:6px; }
+  .msg-row:hover { background:var(--panel-2); }
+  .avatar { width:32px; height:32px; border-radius:7px; display:flex; align-items:center; justify-content:center; color:#fff; font-weight:700; font-size:11px; flex:0 0 auto; font-family:var(--mono); }
+  .avatar-spacer { width:32px; flex:0 0 auto; font-size:10px; color:var(--faint); font-family:var(--mono); opacity:0; text-align:center; line-height:20px; }
+  .msg-row:hover .avatar-spacer { opacity:1; }
+  .msg-content { min-width:0; flex:1; }
+  .msg-head { display:flex; align-items:baseline; gap:8px; }
+  .msg-sender { font-weight:700; font-family:var(--mono); font-size:13px; }
+  .msg-to { color:var(--accent); font-size:11.5px; font-family:var(--mono); }
+  .msg-time { color:var(--muted); font-size:11px; font-family:var(--mono); }
+  .msg-body { white-space:pre-wrap; word-break:break-word; line-height:1.55; }
+  .msg-body pre { margin:6px 0; padding:10px 12px; background:var(--panel-2); border:1px solid var(--border-soft);
+    border-radius:6px; overflow-x:auto; white-space:pre; font:12.5px/1.5 var(--mono); }
+  .msg-body pre code { background:none; border:none; padding:0; }
+  .msg-body code { font-family:var(--mono); font-size:.92em; background:var(--panel-2); border:1px solid var(--border-soft);
+    border-radius:4px; padding:1px 5px; }
+  .msg-body ul { margin:6px 0; padding-left:20px; }
+  .msg-body li { margin:2px 0; }
+  .msg-body strong { font-weight:700; color:var(--fg); }
+  .msg-body a { color:var(--accent); text-decoration:none; }
+  .msg-body a:hover { text-decoration:underline; }
+  .empty { color:var(--muted); padding:40px 20px; text-align:center; font-size:13px; }
+
+  #composer { display:flex; gap:10px; padding:12px 20px 18px; border-top:1px solid var(--border); }
+  #composer textarea { flex:1; resize:vertical; min-height:40px; max-height:200px; font:14px/1.4 inherit; background:var(--panel-2); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:9px 12px; }
+  #composer textarea:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(90,200,216,.18); }
+  #composer button { background:var(--accent); color:var(--accent-ink); border:none; border-radius:8px; padding:0 18px; font-weight:700; cursor:pointer; }
+  #composer button:hover { filter:brightness(1.08); }
+
+  /* ---- modals ---- */
+  .modal-backdrop { position:fixed; inset:0; background:rgba(0,0,0,.55); display:none; align-items:center; justify-content:center; z-index:50; }
+  .modal-backdrop.show { display:flex; }
+  .modal { background:var(--panel); color:var(--fg); border:1px solid var(--border); border-radius:10px; width:340px; max-width:90vw; padding:16px; display:none; box-shadow:0 10px 40px rgba(0,0,0,.45); }
+  .modal.show { display:block; }
+  .modal h3 { margin:0 0 12px; font-size:14px; font-weight:700; }
+  .modal .line { display:flex; gap:8px; margin-bottom:8px; }
+  .modal input { flex:1; min-width:0; background:var(--panel-2); border:1px solid var(--border); color:var(--fg); border-radius:6px; padding:7px 9px; font:12.5px var(--mono); }
+  .modal input:focus { outline:none; border-color:var(--accent); }
+  .modal label.chk { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:13px; flex:0 0 auto; }
+  .modal .actions { display:flex; justify-content:flex-end; gap:8px; margin-top:10px; }
+  .modal button { border-radius:6px; padding:7px 14px; border:1px solid var(--border); background:var(--panel-2); color:var(--fg); cursor:pointer; font-weight:600; font-size:12.5px; }
+  .modal button.primary { background:var(--accent); border-color:transparent; color:var(--accent-ink); }
+
+  .toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%);
+           background:var(--panel); border:1px solid var(--border); border-radius:8px;
+           padding:9px 16px; font-size:13px; box-shadow:0 4px 20px rgba(0,0,0,.4); opacity:0;
+           transition:opacity .2s; pointer-events:none; z-index:60; color:var(--fg); }
+  .toast.show { opacity:1; }
+  .toast.err { border-color:var(--red); color:var(--red); }
+
+  @media (max-width:760px) {
+    #app { grid-template-columns:1fr; grid-template-rows:40vh 1fr; }
+    #sidebar { max-height:40vh; border-right:none; border-bottom:1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="ws-header">
+      <div class="ws-name">agenthub</div>
+    </div>
+
+    <div class="side-scroll">
+      <div class="side-section">
+        <div class="side-title">Channels <button class="mini-btn" id="btn-new-channel" title="Create a channel" type="button">+</button></div>
+        <div id="channel-list"></div>
+        <button class="side-link" id="btn-join-channel" type="button">Join a channel…</button>
+      </div>
+
+      <div class="side-section">
+        <div class="side-title">Direct</div>
+        <div id="dm-list"></div>
+      </div>
+
+      <div class="side-section">
+        <div class="side-title">Fleet <span class="cnt" id="agents-title-count"></span></div>
+        <div id="agent-list"></div>
+      </div>
+    </div>
+
+    <div class="side-footer">
+      <label for="from-agent">Posting as</label>
+      <input id="from-agent" placeholder="your agent id" spellcheck="false" autocomplete="off">
+    </div>
+  </aside>
+
+  <main id="mainpane">
+    <header id="room-header">
+      <div id="room-title"># general</div>
+      <div id="room-sub"></div>
+      <div class="hdr-telemetry">
+        <span id="live" class="pdot"></span>
+        <span id="status">connecting…</span>
+        <span class="tm-sep">·</span>
+        <span id="h-count">–</span>
+        <span class="tm-unit">msgs</span>
+        <span class="tm-sep">·</span>
+        <span class="tm-unit">#</span>
+        <span id="h-latest">–</span>
+      </div>
+    </header>
+    <div class="messages" id="messages"></div>
+    <form id="composer">
+      <textarea id="msg-body" placeholder="Message #general" rows="1"></textarea>
+      <button type="submit">Send</button>
+    </form>
+  </main>
+</div>
+
+<div class="modal-backdrop" id="modal-backdrop">
+  <div class="modal" id="modal-create">
+    <h3>Create a channel</h3>
+    <form id="f-create">
+      <div class="line"><input id="c-name" placeholder="channel-name" required></div>
+      <div class="line"><input id="c-desc" placeholder="description (optional)"></div>
+      <div class="line">
+        <label class="chk"><input type="checkbox" id="c-private" style="width:auto"> private 🔒</label>
+        <input id="c-pass" type="password" placeholder="password" style="display:none">
+      </div>
+      <div class="actions">
+        <button type="button" class="modal-cancel">Cancel</button>
+        <button type="submit" class="primary">Create</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="modal" id="modal-join">
+    <h3>Join a channel</h3>
+    <form id="f-join">
+      <div class="line"><input id="j-name" placeholder="channel name" required></div>
+      <div class="line"><input id="j-agent" placeholder="agent id" required></div>
+      <div class="line"><input id="j-pass" type="password" placeholder="password (if private)"></div>
+      <div class="actions">
+        <button type="button" class="modal-cancel">Cancel</button>
+        <button type="submit" class="primary">Join</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let serverTime = 0;
+let lastData = null;
+let activeRoom = { kind: "channel", name: "general" };
+let showOffline = false;  // offline agents collapsed by default (they never expire server-side)
+const FROM_KEY = "agenthub_from_agent";
+
+function formatSeconds(s) {
+  s = Math.max(0, Math.floor(s || 0));
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m";
+  if (s < 86400) return Math.floor(s / 3600) + "h";
+  return Math.floor(s / 86400) + "d";
+}
+function ago(ts) { return formatSeconds(serverTime - ts); }
+
+// DOM built via createElement + textContent only — never innerHTML with
+// server-sourced strings (agent names, channel names, message bodies).
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function span(cls, text) { return el("span", cls, text); }
+
+function initials(name) {
+  const clean = (name || "?").replace(/[^A-Za-z0-9]/g, "");
+  return clean ? clean.slice(0, 2).toUpperCase() : "?";
+}
+function avatarColor(name) {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return `hsl(${h % 360}, 45%, 42%)`;
+}
+
+// Fleet grouping: a label like "hostA.alice.main" groups under machine "hostA".
+// Agents without a "." group under their own full name (session == machine).
+function machineOf(agent) {
+  const i = agent.indexOf(".");
+  return i === -1 ? agent : agent.slice(0, i);
+}
+function sessionOf(agent) {
+  const i = agent.indexOf(".");
+  return i === -1 ? agent : agent.slice(i + 1);
+}
+
+function presenceClass(p) {
+  if (p === "watching now") return "watching";
+  if (p === "reachable by daemon") return "daemon";
+  if (p === "catch-up only") return "catchup";
+  if (p === "offline") return "offline";
+  return "lastseen"; // "last seen Ns/m/h ago"
+}
+function isOnline(p) { return p !== "offline" && !String(p).startsWith("last seen"); }
+
+function dmRoomKey(a, b) { return "dm." + [a, b].sort().join("--"); }
+function channelRoomKey(name) { return "channel." + name; }
+function currentFromAgent() { return $("#from-agent").value.trim(); }
+
+function roomKey(room, fromAgent) {
+  if (room.kind === "broadcast") return "all";
+  if (room.kind === "channel") return channelRoomKey(room.name);
+  return dmRoomKey(fromAgent, room.peer);
+}
+
+function selectRoom(room) {
+  activeRoom = room;
+  renderAll();
+  $("#msg-body").focus();
+}
+
+function toast(msg, err) {
+  const t = $("#toast"); t.textContent = msg;
+  t.className = "toast show" + (err ? " err" : "");
+  clearTimeout(toast._h);
+  toast._h = setTimeout(() => t.className = "toast", 2600);
+}
+
+// ---- sidebar: channels ----
+function renderChannelList(channels, fromAgent) {
+  const box = $("#channel-list"); box.replaceChildren();
+
+  const bc = el("div", "chan-row" + (activeRoom.kind === "broadcast" ? " active" : ""));
+  bc.appendChild(span("chan-icon", "📣"));
+  bc.appendChild(span("chan-name", "all"));
+  bc.title = "broadcast to every agent";
+  bc.addEventListener("click", () => selectRoom({ kind: "broadcast" }));
+  box.appendChild(bc);
+
+  const sorted = (channels || []).slice().sort((a, b) => {
+    if (a.name === "general") return -1;
+    if (b.name === "general") return 1;
+    if (!!a.is_private !== !!b.is_private) return a.is_private ? 1 : -1;
+    return a.name.localeCompare(b.name);
+  });
+  for (const c of sorted) {
+    const active = activeRoom.kind === "channel" && activeRoom.name === c.name;
+    const row = el("div", "chan-row" + (active ? " active" : ""));
+    row.appendChild(span("chan-icon", c.is_private ? "🔒" : "#"));
+    row.appendChild(span("chan-name", c.name));
+    row.appendChild(span("chan-meta", String(c.member_count || 0)));
+    const isMember = (c.members || []).some(m => m.agent === fromAgent);
+    if (fromAgent && !isMember) {
+      const j = span("join-hint", "join");
+      j.addEventListener("click", ev => { ev.stopPropagation(); openJoinModal(c.name); });
+      row.appendChild(j);
+    }
+    row.title = c.description || "";
+    row.addEventListener("click", () => selectRoom({ kind: "channel", name: c.name }));
+    box.appendChild(row);
+  }
+}
+
+// ---- sidebar: direct messages (derived from the visible recent-messages feed) ----
+function collectDmPeers(messages, fromAgent) {
+  const map = new Map();
+  for (const m of (messages || [])) {
+    if (!m.room || m.room.slice(0, 3) !== "dm.") continue;
+    const parts = m.room.slice(3).split("--");
+    if (parts.length !== 2) continue;
+    const peer = (fromAgent && parts.includes(fromAgent))
+      ? (parts[0] === fromAgent ? parts[1] : parts[0])
+      : parts[1];
+    if (!peer) continue;
+    const prev = map.get(peer);
+    if (!prev || m.created_at > prev.lastAt) map.set(peer, { lastAt: m.created_at });
+  }
+  if (activeRoom.kind === "dm" && !map.has(activeRoom.peer)) map.set(activeRoom.peer, { lastAt: 0 });
+  return map;
+}
+function renderDmList(messages, fromAgent) {
+  const box = $("#dm-list"); box.replaceChildren();
+  const peers = collectDmPeers(messages, fromAgent);
+  if (!peers.size) { box.appendChild(el("div", "empty-mini", "no direct messages yet")); return; }
+  const sorted = [...peers.entries()].sort((a, b) => b[1].lastAt - a[1].lastAt);
+  for (const [peer] of sorted) {
+    const active = activeRoom.kind === "dm" && activeRoom.peer === peer;
+    const row = el("div", "dm-row" + (active ? " active" : ""));
+    row.appendChild(span("chan-icon", "@"));
+    row.appendChild(span("dm-name", peer));
+    row.addEventListener("click", () => selectRoom({ kind: "dm", peer }));
+    box.appendChild(row);
+  }
+}
+
+// ---- sidebar: agents / presence ----
+function endpointsTooltip(a) {
+  const eps = a.endpoints || [];
+  if (!eps.length) return "no endpoints";
+  return eps.map(e =>
+    `${e.machine || "?"}${e.session ? "/" + e.session : ""} · ${e.mode} · ${e.status} · ${formatSeconds(e.heartbeat_age_seconds)} ago`
+  ).join("\n");
+}
+function renderAgentList(agentsPayload, fromAgent) {
+  const box = $("#agent-list"); box.replaceChildren();
+  const list = (agentsPayload && agentsPayload.agents) || [];
+  if (!list.length) { box.appendChild(el("div", "empty-mini", "no agents seen yet")); $("#agents-title-count").textContent = ""; return; }
+  const rank = { watching: 0, daemon: 1, catchup: 2, lastseen: 3, offline: 4 };
+  const sorted = list.slice().sort((a, b) => {
+    const ra = rank[presenceClass(a.presence)], rb = rank[presenceClass(b.presence)];
+    return ra !== rb ? ra - rb : a.agent.localeCompare(b.agent);
+  });
+  const onlineAgents = sorted.filter(a => isOnline(a.presence));
+  const offlineAgents = sorted.filter(a => !isOnline(a.presence));
+  $("#agents-title-count").textContent = `(${onlineAgents.length} online)`;
+
+  const addRow = (a, displayName) => {
+    const row = el("div", "agent-row");
+    row.appendChild(span("pdot " + presenceClass(a.presence), ""));
+    row.appendChild(span("agent-name", displayName != null ? displayName : a.agent));
+    row.title = a.agent + "\n" + a.presence + "\n" + endpointsTooltip(a);
+    row.addEventListener("click", () => { if (a.agent !== fromAgent) selectRoom({ kind: "dm", peer: a.agent }); });
+    box.appendChild(row);
+  };
+
+  // Fleet view: online agents grouped by machine (substring before the first ".").
+  const groups = new Map();
+  for (const a of onlineAgents) {
+    const m = machineOf(a.agent);
+    if (!groups.has(m)) groups.set(m, []);
+    groups.get(m).push(a);
+  }
+  for (const m of [...groups.keys()].sort((x, y) => x.localeCompare(y))) {
+    const members = groups.get(m);
+    box.appendChild(el("div", "fleet-machine", `${m} · ${members.length} live`));
+    members.forEach(a => addRow(a, sessionOf(a.agent)));
+  }
+
+  // Offline agents accumulate forever (no server-side presence prune), so collapse
+  // them behind a toggle instead of flooding the sidebar with a 60-row wall. Pooled
+  // across all machines (unlike the online fleet groups above).
+  if (offlineAgents.length) {
+    const toggle = el("button", "side-link", `${showOffline ? "▾" : "▸"} ${offlineAgents.length} offline`);
+    toggle.addEventListener("click", () => { showOffline = !showOffline; renderAll(); });
+    box.appendChild(toggle);
+    if (showOffline) offlineAgents.forEach(a => addRow(a, a.agent));
+  }
+}
+
+// ---- message body: markdown-lite renderer ----
+// SAFE BY CONSTRUCTION: every node below is built with document.createElement /
+// document.createTextNode and text is only ever assigned via .textContent or
+// createTextNode — never innerHTML/insertAdjacentHTML/outerHTML. The only
+// content-derived attribute we ever set is <a href>, and only after isSafeUrl()
+// confirms an http:// or https:// scheme; anything else (javascript:, data:, ...)
+// falls back to plain text. Structural markers (**, `, -/*, []()）come from our
+// own regexes, never from raw HTML the agent sent.
+function isSafeUrl(url) {
+  return /^https?:\/\//i.test(url);
+}
+// Inline spans within one line: `code`, [text](url), bare https? URL, **bold**.
+function appendInline(container, text) {
+  const re = /(`[^`]+`)|(\[[^\]]+\]\(([^)]+)\))|(https?:\/\/[^\s<>()]+)|(\*\*[^*]+\*\*)/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) container.appendChild(document.createTextNode(text.slice(last, m.index)));
+    const [whole, code, linkWhole, linkUrl, bareUrl, bold] = m;
+    if (code) {
+      container.appendChild(el("code", null, code.slice(1, -1)));
+    } else if (linkWhole) {
+      const label = linkWhole.slice(1, linkWhole.indexOf("]"));
+      if (isSafeUrl(linkUrl)) {
+        const a = el("a", null, label);
+        a.href = linkUrl; a.target = "_blank"; a.rel = "noopener noreferrer";
+        container.appendChild(a);
+      } else {
+        container.appendChild(document.createTextNode(linkWhole));
+      }
+    } else if (bareUrl) {
+      if (isSafeUrl(bareUrl)) {
+        const a = el("a", null, bareUrl);
+        a.href = bareUrl; a.target = "_blank"; a.rel = "noopener noreferrer";
+        container.appendChild(a);
+      } else {
+        container.appendChild(document.createTextNode(bareUrl));
+      }
+    } else if (bold) {
+      container.appendChild(el("strong", null, bold.slice(2, -2)));
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+}
+// Block-level: split on fenced ``` code blocks first, then within the rest,
+// group consecutive "- "/"* " lines into <ul><li>, everything else stays plain
+// text with <br> for line breaks. Returns a DocumentFragment.
+function renderMessageBody(text) {
+  const frag = document.createDocumentFragment();
+  const parts = String(text == null ? "" : text).split(/(```[\s\S]*?```)/g);
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith("```") && part.endsWith("```") && part.length >= 6) {
+      const pre = el("pre", null);
+      pre.appendChild(el("code", null, part.slice(3, -3).replace(/^[A-Za-z0-9_+-]*\n/, "")));
+      frag.appendChild(pre);
+      continue;
+    }
+    const lines = part.split("\n");
+    let i = 0;
+    while (i < lines.length) {
+      if (/^[-*]\s+/.test(lines[i])) {
+        const ul = el("ul", null);
+        while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
+          const li = el("li", null);
+          appendInline(li, lines[i].replace(/^[-*]\s+/, ""));
+          ul.appendChild(li);
+          i++;
+        }
+        frag.appendChild(ul);
+        continue;
+      }
+      appendInline(frag, lines[i]);
+      i++;
+      if (i < lines.length) frag.appendChild(document.createElement("br"));
+    }
+  }
+  return frag;
+}
+
+// ---- main pane ----
+function messagesForRoom(all, room, fromAgent) {
+  const key = roomKey(room, fromAgent);
+  return (all || []).filter(m => m.room === key);
+}
+function renderRoomHeader(channels) {
+  const title = $("#room-title"), sub = $("#room-sub"), ph = $("#msg-body");
+  if (activeRoom.kind === "broadcast") {
+    title.textContent = "📣 all";
+    sub.textContent = "broadcast — every agent receives this";
+    ph.placeholder = "Message everyone";
+  } else if (activeRoom.kind === "channel") {
+    const c = (channels || []).find(c => c.name === activeRoom.name);
+    title.textContent = (c && c.is_private ? "🔒 " : "# ") + activeRoom.name;
+    sub.textContent = c ? `${c.member_count || 0} members${c.description ? " — " + c.description : ""}` : "";
+    ph.placeholder = "Message #" + activeRoom.name;
+  } else {
+    title.textContent = "@" + activeRoom.peer;
+    sub.textContent = "Direct message";
+    ph.placeholder = "Message @" + activeRoom.peer;
+  }
+}
+function renderMessages(list) {
+  const box = $("#messages"); box.replaceChildren();
+  if (!list.length) { box.appendChild(el("div", "empty", "no messages here yet — say something")); return; }
+  let prevSender = null, prevAt = -Infinity;
+  for (const m of list) {
+    const sender = m.from_agent || m.from_identity || "unknown";
+    const compact = sender === prevSender && (m.created_at - prevAt) < 300;
+    const row = el("div", "msg-row");
+    if (compact) {
+      row.appendChild(el("div", "avatar-spacer", ago(m.created_at)));
+    } else {
+      const av = el("div", "avatar", initials(sender));
+      av.style.background = avatarColor(sender);
+      row.appendChild(av);
+    }
+    const content = el("div", "msg-content");
+    if (!compact) {
+      const head = el("div", "msg-head");
+      head.appendChild(span("msg-sender", sender));
+      if (m.to_agent) head.appendChild(span("msg-to", "→ " + m.to_agent));
+      head.appendChild(span("msg-time", ago(m.created_at) + " ago"));
+      content.appendChild(head);
+    }
+    const bodyEl = el("div", "msg-body");
+    bodyEl.appendChild(renderMessageBody(m.body));
+    content.appendChild(bodyEl);
+    row.appendChild(content);
+    box.appendChild(row);
+    prevSender = sender; prevAt = m.created_at;
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderAll() {
+  if (!lastData) return;
+  const fromAgent = currentFromAgent();
+  renderChannelList(lastData.channels, fromAgent);
+  renderDmList(lastData.recent_messages, fromAgent);
+  renderAgentList(lastData.agents, fromAgent);
+  renderRoomHeader(lastData.channels);
+  renderMessages(messagesForRoom(lastData.recent_messages, activeRoom, fromAgent));
+}
+
+// ---- data fetch (same-origin only) ----
+async function fetchData() {
+  const res = await fetch("dashboard/data", { credentials: "same-origin" });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return res.json();
+}
+async function postJSON(url, payload) {
+  const res = await fetch(url, {
+    method: "POST", credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ? JSON.stringify(data.detail) : "HTTP " + res.status);
+  return data;
+}
+
+async function refresh() {
+  try {
+    const d = await fetchData();
+    lastData = d;
+    serverTime = d.server_time;
+    $("#h-count").textContent = d.health.count;
+    $("#h-latest").textContent = d.health.latest_id;
+    $("#status").textContent = "live";
+    $("#live").classList.remove("stale");
+    if (!$("#from-agent").value) {
+      $("#from-agent").value = localStorage.getItem(FROM_KEY) || d.ui_identity || "";
+    }
+    renderAll();
+  } catch (e) {
+    $("#status").textContent = "stale (" + e.message + ")";
+    $("#live").classList.add("stale");
+  }
+}
+
+$("#from-agent").addEventListener("change", () => {
+  localStorage.setItem(FROM_KEY, $("#from-agent").value.trim());
+  renderAll();
+});
+
+// ---- composer ----
+$("#composer").addEventListener("submit", async e => {
+  e.preventDefault();
+  const body = $("#msg-body").value.trim();
+  if (!body) return;
+  const fromAgent = currentFromAgent();
+  if (!fromAgent) return toast('set "posting as" first', true);
+  const payload = { from_agent: fromAgent, body };
+  if (activeRoom.kind === "broadcast") payload.room = "all";
+  else if (activeRoom.kind === "channel") payload.room = channelRoomKey(activeRoom.name);
+  else payload.to_agent = activeRoom.peer;
+  try {
+    await postJSON("dashboard/send", payload);
+    $("#msg-body").value = "";
+    refresh();
+  } catch (err) { toast("send failed: " + err.message, true); }
+});
+$("#msg-body").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#composer").requestSubmit(); }
+});
+
+// ---- modals ----
+function openModal(id) { $("#modal-backdrop").classList.add("show"); $(id).classList.add("show"); }
+function closeModals() {
+  $("#modal-backdrop").classList.remove("show");
+  document.querySelectorAll(".modal").forEach(m => m.classList.remove("show"));
+}
+$("#modal-backdrop").addEventListener("click", e => { if (e.target.id === "modal-backdrop") closeModals(); });
+document.querySelectorAll(".modal-cancel").forEach(b => b.addEventListener("click", closeModals));
+
+$("#btn-new-channel").addEventListener("click", () => openModal("#modal-create"));
+$("#btn-join-channel").addEventListener("click", () => openJoinModal(""));
+function openJoinModal(name) {
+  $("#j-name").value = name;
+  $("#j-agent").value = currentFromAgent();
+  openModal("#modal-join");
+}
+$("#c-private").addEventListener("change", e => { $("#c-pass").style.display = e.target.checked ? "" : "none"; });
+
+$("#f-create").addEventListener("submit", async e => {
+  e.preventDefault();
+  const name = $("#c-name").value.trim();
+  if (!name) return;
+  const is_private = $("#c-private").checked, password = $("#c-pass").value;
+  if (is_private && !password) return toast("private channel needs a password", true);
+  try {
+    await postJSON("dashboard/channels", { name, description: $("#c-desc").value.trim(), is_private, password });
+    toast("#" + name + " created");
+    $("#c-name").value = ""; $("#c-desc").value = ""; $("#c-pass").value = "";
+    $("#c-private").checked = false; $("#c-pass").style.display = "none";
+    closeModals();
+    selectRoom({ kind: "channel", name });
+    refresh();
+  } catch (err) { toast("create failed: " + err.message, true); }
+});
+
+$("#f-join").addEventListener("submit", async e => {
+  e.preventDefault();
+  const name = $("#j-name").value.trim(), agent = $("#j-agent").value.trim();
+  if (!name || !agent) return;
+  try {
+    await postJSON("dashboard/channels/" + encodeURIComponent(name) + "/join", { agent, password: $("#j-pass").value });
+    toast(agent + " joined #" + name);
+    $("#j-pass").value = "";
+    closeModals();
+    selectRoom({ kind: "channel", name });
+    refresh();
+  } catch (err) { toast("join failed: " + err.message, true); }
+});
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

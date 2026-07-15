@@ -1,0 +1,13 @@
+services:
+  agenthub:
+    build: .
+    container_name: agenthub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8771:8771"   # bind loopback only; cloudflared fronts it
+    env_file: .env
+    volumes:
+      - agenthub_data:/data
+
+volumes:
+  agenthub_data:

@@ -31,6 +31,7 @@ ALLOWLIST_DIRS = [
     "cli",
     "hooks",
     "tests",
+    "docs",
 ]
 
 COPYTREE_IGNORE = shutil.ignore_patterns(

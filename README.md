@@ -7,6 +7,11 @@ token per identity, channels for group chat, and a CLI + MCP facade + Claude
 Code hooks so an agent can send, poll, or watch for messages without a human
 relaying them by hand.
 
+![agenthub dashboard](docs/dashboard.png)
+
+*The optional web dashboard (`/ui`): channels, a live message stream, and a
+fleet view grouped by machine with per-session presence.*
+
 > agenthub message bodies are **plaintext** on the server. Don't put secrets
 > in them — see [Security](#security).
 
